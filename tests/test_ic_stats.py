@@ -69,6 +69,28 @@ def test_ic_decay_horizon1_matches_calc_ic():
     assert np.allclose(decay["ic_mean"].to_numpy(), 1.0, atol=1e-6)
 
 
+def test_forward_return_uses_calendar_not_tradable_gap():
+    prices = pd.DataFrame(
+        {
+            "trade_date": ["d00", "d01", "d02", "d03", "d04"],
+            "ts_code": ["S.SZ"] * 5,
+            "open": [1, 2, 3, 4, 5], "high": [1, 2, 3, 4, 5],
+            "low": [1, 2, 3, 4, 5], "close": [1, 2, 3, 4, 5],
+            "volume": [100] * 5, "amount": [1000] * 5, "adj_factor": [1] * 5,
+            "tradable": [True, True, False, True, True],
+        }
+    )
+    factors = pd.DataFrame(
+        {"date": ["d00", "d01", "d03", "d04"], "ts_code": ["S.SZ"] * 4, "factor": [0, 1, 2, 3]}
+    )
+    fac, rets = make_daily_panel(factors, prices, horizon=1)
+    d01 = rets[rets["date"] == "d01"]
+    assert len(d01) == 1
+    # d01 的 1 日收益 = close[d02]/close[d01] - 1 = 3/2 - 1 = 0.5，
+    # 而不是跳过不可交易的 d02 直接到 d03 的 4/2-1=1.0
+    assert np.isclose(d01["fwd_ret"].iloc[0], 0.5)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

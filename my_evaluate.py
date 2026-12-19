@@ -175,7 +175,7 @@ def _annualize_daily(r: pd.Series) -> float:
 def layer_daily(
     factors_df: pd.DataFrame,
     returns_df: pd.DataFrame,
-    n_groups: int = 5,
+    n_groups: int = config.N_GROUPS,
 ) -> pd.DataFrame:
     """每个调仓日一行：G1…G5、ls。索引是 date。
 
@@ -213,7 +213,7 @@ def layer_daily(
 def layer_backtest(
     factors_df: pd.DataFrame,
     returns_df: pd.DataFrame,
-    n_groups: int = 5,
+    n_groups: int = config.N_GROUPS,
 ) -> dict:
     """按因子分 5 组，等权持有 1 天。
 
@@ -273,9 +273,10 @@ def daily_turnover(
     returns_df: pd.DataFrame,
     n_groups: int = config.N_GROUPS,
 ) -> pd.Series:
-    """L-S 组合日换手率 τ_t = 0.5×(G1 换手 + G{n} 换手)。
+    """L-S 组合日换手率 τ_t = G1 换手 + G{n} 换手（两腿合计）。
 
     单腿换手 = 1 − |G_t ∩ G_{t−1}| / |G_t|（等权、忽略价格漂移的近似）。
+    多空是「多头 $1 + 空头 $1」两条腿，成本要两条腿各扣一次，所以用合计而非平均。
     首个交易日无前一日 → NaN。
     """
     membership = group_membership(factors_df, returns_df, n_groups)
@@ -292,12 +293,15 @@ def daily_turnover(
         for lab in legs:
             c = cur[lab]
             fracs.append(1.0 - len(prev[lab] & c) / len(c) if c else np.nan)
-        out[d] = float(np.nanmean(fracs)) if not np.isnan(fracs).all() else np.nan
+        out[d] = float(np.nansum(fracs)) if not np.isnan(fracs).any() else np.nan
     return pd.Series(out, name="turnover")
 
 
 def apply_cost(panel: pd.DataFrame, turnover: pd.Series, cost_bps: float) -> pd.DataFrame:
-    """净多空日收益 ls_net = ls − τ × cost_bps/1e4。"""
+    """净多空日收益 ls_net = ls − τ × cost_bps/1e4。
+
+    τ 是两腿合计换手（G1+G5，范围 [0,2]），cost_bps 是往返成本（买+卖）。
+    """
     out = panel.copy()
     t = turnover.reindex(out.index)
     out["ls_net"] = out["ls"] - t * (cost_bps / 1e4)
@@ -322,7 +326,7 @@ def cost_sensitivity(
                 "cost_bps": bps,
                 "ls_ann_net": _annualize_daily(p["ls_net"]),
                 "sharpe_net": sharpe,
-                "mean_turnover": float(turnover.mean()),
+                "turnover_2leg": float(turnover.mean()),
             }
         )
     return pd.DataFrame(rows)
@@ -352,7 +356,7 @@ def evaluate_factor(
         "sharpe": gross_sharpe,
         "sharpe_net": net_sharpe,
         "max_dd": mdd,
-        "mean_turnover": float(turnover.mean()),
+        "turnover_2leg": float(turnover.mean()),
     }
 
 
@@ -435,7 +439,7 @@ def plot_layer_backtest(
     returns_df: pd.DataFrame,
     *,
     factor_name: str | None = None,
-    n_groups: int = 5,
+    n_groups: int = config.N_GROUPS,
     plots_dir: Path | None = PLOTS_DIR,
     show: bool = False,
 ) -> plt.Figure | None:
@@ -514,7 +518,7 @@ def summary(factors_df: pd.DataFrame, returns_df: pd.DataFrame) -> pd.DataFrame:
     for col in FACTOR_COLS:
         one = factors_df[["date", "ts_code", col]]
         ic = calc_ic(one, returns_df)
-        bt = layer_backtest(one, returns_df, n_groups=5)
+        bt = layer_backtest(one, returns_df, n_groups=config.N_GROUPS)
         row = {"factor": col, **ic, **bt}
         rows.append(row)
     return pd.DataFrame(rows)
@@ -536,14 +540,16 @@ def make_daily_panel(
     px["date"] = px["date"].astype(str)
     # 后复权：fwd_ret 用 hfq 收盘，消除分红送股假跳空
     px = hfq_prices(px)
-    # 只保留可交易行（停牌/退市/涨跌停/ST/新股已被 data_prep 标为不可交易）
-    if "tradable" in px.columns:
-        px = px[px["tradable"]]
     px = px.sort_values(["ts_code", "date"])
 
-    # 按股票把未来第 h 日收盘挪到今天：缺下一交易日（停牌末段、退市）则为空
+    # 先在完整序列上算未来第 h 日收盘：shift 必须按「真实交易日」走，
+    # 不能先过滤可交易行，否则不可交易日会被跳过、持有期被拉长（前视/错配）。
     px["close_next"] = px.groupby("ts_code", sort=False)["close"].shift(-horizon)
     px["fwd_ret"] = px["close_next"] / px["close"] - 1
+
+    # 只保留信号日 t 可交易的行（能否在 t 买入）；t+h 是否可交易不影响已实现的收益
+    if "tradable" in px.columns:
+        px = px[px["tradable"]]
     returns_df = px[["date", "ts_code", "fwd_ret"]]
 
     fac = factors_df.copy()
@@ -630,7 +636,7 @@ def main() -> None:
     print(f"\n成本（默认往返 {config.COST_ROUND_TRIP_BPS:.0f} bps）— gross vs net 多空:")
     net_rows = [evaluate_factor(col, fac[["date", "ts_code", col]], rets) for col in FACTOR_COLS]
     net_df = pd.DataFrame(net_rows)
-    net_cols = ["factor", "ls_ann", "ls_ann_net", "sharpe", "sharpe_net", "mean_turnover"]
+    net_cols = ["factor", "ls_ann", "ls_ann_net", "sharpe", "sharpe_net", "turnover_2leg"]
     print(net_df[net_cols].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
 
     print("\nIC 衰减（持有期 1/5/10/20 日）:")

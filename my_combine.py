@@ -209,7 +209,7 @@ def main() -> None:
     print(f"成本: 默认往返 {config.COST_ROUND_TRIP_BPS:.0f} bps，净 = 毛 - 换手 × bps")
     show = [
         "factor", "n_days", "rank_ic", "ls_ann", "ls_ann_net",
-        "sharpe", "sharpe_net", "max_dd", "mean_turnover",
+        "sharpe", "sharpe_net", "max_dd", "turnover_2leg",
     ]
     print(table[show].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
 
