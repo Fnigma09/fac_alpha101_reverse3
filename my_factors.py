@@ -4,8 +4,9 @@ my_factors.py — 三个 Alpha 因子（单只股票）
 输入
 ----
 df : 一只股票的日线，已按日期从早到晚排序。
-     列至少要有 open, high, low, close, vol, amount。
-     索引保持原样（日期或行号都可以）。
+     列至少要有 open, high, low, close, amount。
+     open/high/low/close 须已由调用方做后复权（hfq = 原价 × adj_factor）；
+     amount 是成交额（千元）。索引保持原样（日期或行号都可以）。
 
 输出
 ----
@@ -14,14 +15,13 @@ pd.Series，索引与 df 相同，值是当天的因子分数。
 
 关键假设
 ----
-- 价格、成交量按调用方给的原样使用（本文件不做复权）。
+- 调用方负责后复权与成交量→成交额（amount）的替换，本文件按传入原样使用。
 - 三个因子都是沿时间计算，所以一只股票一张表就够。
 
 已知局限
 ----
 - Alpha#23 的公式来自论文，Parsnip77 仓库没有实现。
 - 未做去极值、标准化；原始分数尺度各不相同。
-- amount 本课三个公式都没用到，列要求只是为了和日线表对齐。
 """
 
 from __future__ import annotations
@@ -44,10 +44,10 @@ def calc_alpha6(df: pd.DataFrame) -> pd.Series:
         (-1) * correlation(open, volume, 10)
     经济逻辑：开盘价和成交量越是同向变动，分数越低。
     """
-    _require_sorted_columns(df, ["open", "vol"])
+    _require_sorted_columns(df, ["open", "amount"])
 
-    # 价量是否同向：公式里的 correlation(open, volume, 10)
-    corr_10 = df["open"].rolling(window=10, min_periods=10).corr(df["vol"])
+    # 价量是否同向：公式里的 correlation(open, volume, 10)；volume 改用 amount
+    corr_10 = df["open"].rolling(window=10, min_periods=10).corr(df["amount"])
     # 取负：同向相关越强，因子越负
     alpha = -corr_10
     alpha.name = "alpha6"
@@ -61,10 +61,10 @@ def calc_alpha12(df: pd.DataFrame) -> pd.Series:
         sign(delta(volume, 1)) * (-1 * delta(close, 1))
     经济逻辑：成交量变大时，对当天收盘涨跌取反。
     """
-    _require_sorted_columns(df, ["close", "vol"])
+    _require_sorted_columns(df, ["close", "amount"])
 
-    # 量能方向的原料：公式里的 delta(volume, 1)，后面只保留符号
-    vol_chg_1 = df["vol"].diff(1)
+    # 量能方向的原料：公式里的 delta(volume, 1)，volume 改用 amount，后面只保留符号
+    vol_chg_1 = df["amount"].diff(1)
     # 把量的变动收成 +1 / -1 / 0，对应公式里的 sign(...)
     vol_sign = np.sign(vol_chg_1)
     # 当天价格变动：公式里的 delta(close, 1)

@@ -23,8 +23,9 @@ my_preprocess.py — 因子预处理（去极值 → 标准化 → 行业中性�
 ----
 - 行业来自 Tushare stock_basic.industry，非申万分类，且是名单快照，
   不是历史上每一天的真实行业 → 存在行业分类前视偏差。
-- 相对仓库 FactorCleaner：这里不做市值中性化，中性化后也不再二次 z-score，
-  也不把空值填成 0。
+- 市值用 daily_basic.total_mv 的对数 log(total_mv.clip(1e-10))，对齐上游 FactorCleaner。
+- 相对仓库 FactorCleaner：中性化后不再二次 z-score，也不把空值填成 0
+  （下游用 Spearman/qcut 只关心排序，尺度不影响结果）。
 - MAD 公式与仓库一致（含 1.4826）；若某日有效样本太少或 MAD=0，该日可能几乎不变或全空。
 """
 
@@ -35,15 +36,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import config
 from my_factors import calc_alpha6, calc_alpha12, calc_alpha23
 
 ROOT = Path(__file__).resolve().parent
-DATA_DIR = ROOT / "data"
-FACTOR_COLS = ["alpha6", "alpha12", "alpha23"]
+DATA_DIR = config.DATA_DIR
+FACTOR_COLS = config.FACTOR_COLS
 
 # 与 FactorCleaner 一致：3 × 1.4826 × MAD
-MAD_LIMITS = 3.0
-MAD_SCALE = 1.4826
+MAD_LIMITS = config.MAD_LIMITS
+MAD_SCALE = config.MAD_SCALE
 
 
 def winsorize_mad_cs(df: pd.DataFrame, factor_col: str, date_col: str = "date") -> pd.Series:
@@ -86,47 +88,64 @@ def standardize_zscore_cs(df: pd.DataFrame, factor_col: str, date_col: str = "da
 def neutralize(
     df: pd.DataFrame,
     factor_col: str,
+    *,
     industry_col: str = "industry",
+    log_mv_col: str = "log_mv",
     date_col: str = "date",
+    use_industry: bool = True,
+    use_mktcap: bool = True,
 ) -> pd.Series:
-    """截面行业中性化：对每个交易日，用 industry 哑变量做 OLS，取残差。
+    """截面中性化：对每个交易日，用 [截距 + log 市值 + 行业哑变量] 做 OLS，取残差。
 
     行业分类来源为 Tushare stock_basic 的 industry 字段，非申万分类，
     非历史时点分类，存在行业分类前视偏差。
 
     规则
     ----
-    - industry 为 NaN 的股票：不参与该日回归，该日该股结果为 NaN。
+    - 所选回归量（log_mv / industry）为 NaN 的股票：不参与该日回归，结果 NaN。
     - 因子本身为 NaN 的股票：不参与回归，结果保持 NaN。
-    - 用 numpy 组哑变量矩阵 + lstsq，减少额外依赖。
+    - use_industry 与 use_mktcap 都为 False 时原样返回（不做去均值），
+      让「关闭中性化」成为真正的 no-op。
+    - 用 numpy 组设计矩阵 + lstsq，减少额外依赖。
 
-    为什么做：去掉「只是某行业整体偏高/偏低」带来的分数，留下行业解释不了的部分。
+    为什么做：去掉「只是市值大/某行业整体偏高」带来的分数，留下解释不了的部分。
     """
-    if industry_col not in df.columns:
+    if not use_industry and not use_mktcap:
+        out = df[factor_col].copy()
+        out.name = factor_col
+        return out
+
+    if use_mktcap and log_mv_col not in df.columns:
+        raise ValueError(f"缺少市值列: {log_mv_col}")
+    if use_industry and industry_col not in df.columns:
         raise ValueError(f"缺少行业列: {industry_col}")
 
     out = pd.Series(np.nan, index=df.index, dtype=float)
 
     for _, g in df.groupby(date_col, sort=False):
         y_all = g[factor_col]
-        ind_all = g[industry_col]
 
-        # 因子有效且行业非空才进回归
-        mask = y_all.notna() & ind_all.notna()
+        # 因子与所选回归量都非空才进回归
+        mask = y_all.notna()
+        if use_mktcap:
+            mask &= g[log_mv_col].notna()
+        if use_industry:
+            mask &= g[industry_col].notna()
         if mask.sum() < 3:
             continue
 
         y = y_all.loc[mask].to_numpy(dtype=float)
-        industries = ind_all.loc[mask].astype(str)
+        cols = []
+        if use_mktcap:
+            cols.append(g.loc[mask, log_mv_col].to_numpy(dtype=float))
+        if use_industry:
+            industries = g.loc[mask, industry_col].astype(str)
+            dummies = pd.get_dummies(industries, drop_first=True, dtype=float)
+            if dummies.shape[1] > 0:
+                cols.append(dummies.to_numpy(dtype=float))
 
-        # 哑变量：丢掉一个行业类别，避免与截距完全共线
-        dummies = pd.get_dummies(industries, drop_first=True, dtype=float)
-        if dummies.shape[1] == 0:
-            # 当天只剩一个行业，没法做行业中性化
-            continue
-
-        # 设计矩阵：截距 + 行业哑变量
-        X = np.column_stack([np.ones(len(y)), dummies.to_numpy(dtype=float)])
+        # 设计矩阵：截距 + log 市值 + 行业哑变量
+        X = np.column_stack([np.ones(len(y)), *cols])
         # 观测要比参数多一点，否则残差不稳定
         if len(y) < X.shape[1] + 2:
             continue
@@ -134,16 +153,17 @@ def neutralize(
         beta, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
         resid = y - X @ beta
         out.loc[g.index[mask]] = resid
-        # industry 为 NaN 的行保持 NaN（out 默认已是 NaN）
+        # 回归量或因子为 NaN 的行保持 NaN（out 默认已是 NaN）
 
     out.name = factor_col
     return out
 
 
-def attach_industry(factors: pd.DataFrame, meta: pd.DataFrame) -> pd.DataFrame:
-    """把 industry 贴到因子表。
+def attach_meta(factors: pd.DataFrame, meta: pd.DataFrame) -> pd.DataFrame:
+    """把 industry 和 log_mv 贴到因子表（市值中性化的输入）。
 
     meta 用 trade_date；factors_raw 用 date。先对齐列名再按主键合并。
+    log_mv = log(total_mv.clip(lower=1e-10))，对齐上游 FactorCleaner。
     """
     m = meta.copy()
     if "trade_date" in m.columns and "date" not in m.columns:
@@ -151,13 +171,23 @@ def attach_industry(factors: pd.DataFrame, meta: pd.DataFrame) -> pd.DataFrame:
     m["date"] = m["date"].astype(str)
     m["ts_code"] = m["ts_code"].astype(str)
 
-    keep = m[["date", "ts_code", "industry"]].drop_duplicates(subset=["date", "ts_code"])
+    keep = m[["date", "ts_code", "industry", "total_mv"]].drop_duplicates(
+        subset=["date", "ts_code"]
+    )
+    keep["log_mv"] = np.log(keep["total_mv"].clip(lower=1e-10))
+    keep = keep[["date", "ts_code", "industry", "log_mv"]]
     out = factors.merge(keep, on=["date", "ts_code"], how="left")
     return out
 
 
-def process_factors(factors_raw: pd.DataFrame, meta: pd.DataFrame) -> pd.DataFrame:
-    """完整清洗流水线。"""
+def process_factors(
+    factors_raw: pd.DataFrame,
+    meta: pd.DataFrame,
+    *,
+    neutralize_mktcap: bool = config.NEUTRALIZE_MKT_CAP,
+    neutralize_industry: bool = config.NEUTRALIZE_INDUSTRY,
+) -> pd.DataFrame:
+    """完整清洗流水线（去极值 → z-score → 市值+行业中性化）。"""
     need = ["date", "ts_code", *FACTOR_COLS]
     missing = [c for c in need if c not in factors_raw.columns]
     if missing:
@@ -166,7 +196,7 @@ def process_factors(factors_raw: pd.DataFrame, meta: pd.DataFrame) -> pd.DataFra
     df = factors_raw[need].copy()
     df["date"] = df["date"].astype(str)
     df["ts_code"] = df["ts_code"].astype(str)
-    df = attach_industry(df, meta)
+    df = attach_meta(df, meta)
 
     cleaned = df[["date", "ts_code"]].copy()
     for col in FACTOR_COLS:
@@ -178,8 +208,14 @@ def process_factors(factors_raw: pd.DataFrame, meta: pd.DataFrame) -> pd.DataFra
         s = standardize_zscore_cs(tmp, col)
         tmp[col] = s
         tmp["industry"] = df["industry"].values
-        # 3) 行业中性化：去掉行业整体偏置
-        cleaned[col] = neutralize(tmp, col)
+        tmp["log_mv"] = df["log_mv"].values
+        # 3) 市值+行业中性化：去掉市值与行业整体偏置
+        cleaned[col] = neutralize(
+            tmp,
+            col,
+            use_industry=neutralize_industry,
+            use_mktcap=neutralize_mktcap,
+        )
 
     return cleaned
 
@@ -191,13 +227,14 @@ def build_factors_raw_from_prices(
 ) -> pd.DataFrame:
     """从 prices 按股票算三个因子，写成 factors_raw 长表。
 
-    prices 列名用 trade_date / volume；因子函数要 vol，这里做映射。
+    prices 价列在此做后复权（hfq），因子函数用 amount（成交额）。
     """
+    from my_data_prep import hfq_prices
+
     p = prices.copy()
     if "trade_date" in p.columns:
         p = p.rename(columns={"trade_date": "date"})
-    if "volume" in p.columns and "vol" not in p.columns:
-        p = p.rename(columns={"volume": "vol"})
+    p = hfq_prices(p)
 
     p["date"] = p["date"].astype(str)
     if start_date is not None:
@@ -287,7 +324,9 @@ def main() -> None:
         print("未找到 factors_raw.parquet，从 prices 计算三个因子（可能较慢）...")
         prices = pd.read_parquet(prices_path)
         # 与 my_data_prep 默认窗口一致；可按需改
-        raw = build_factors_raw_from_prices(prices, start_date="20190101", end_date="20231231")
+        raw = build_factors_raw_from_prices(
+            prices, start_date=config.START_DATE, end_date=config.END_DATE
+        )
         raw.to_parquet(raw_path, index=False)
         print(f"已写入 {raw_path}  shape={raw.shape}")
     else:
@@ -296,9 +335,25 @@ def main() -> None:
         print(f"读取 {raw_path}  shape={raw.shape}")
 
     print("清洗中...")
-    clean = process_factors(raw, meta)
+    clean = process_factors(
+        raw,
+        meta,
+        neutralize_mktcap=config.NEUTRALIZE_MKT_CAP,
+        neutralize_industry=config.NEUTRALIZE_INDUSTRY,
+    )
     clean.to_parquet(clean_path, index=False)
     print(f"已写入 {clean_path}")
+
+    # 行业敏感性对照：同一套市值中性化，但关闭行业中性化
+    noind_path = DATA_DIR / "factors_clean_noind.parquet"
+    clean_noind = process_factors(
+        raw,
+        meta,
+        neutralize_mktcap=config.NEUTRALIZE_MKT_CAP,
+        neutralize_industry=False,
+    )
+    clean_noind.to_parquet(noind_path, index=False)
+    print(f"已写入 {noind_path}（无行业中性化对照）")
 
     _verify(raw, clean, meta)
 

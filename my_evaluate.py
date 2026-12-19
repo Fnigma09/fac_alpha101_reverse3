@@ -41,11 +41,13 @@ import matplotlib.ticker as mticker
 import numpy as np
 import pandas as pd
 
+import config
+
 ROOT = Path(__file__).resolve().parent
-DATA_DIR = ROOT / "data"
-PLOTS_DIR = ROOT / "plots"
-FACTOR_COLS = ["alpha6", "alpha12", "alpha23"]
-TRADING_DAYS = 252
+DATA_DIR = config.DATA_DIR
+PLOTS_DIR = config.PLOTS_DIR
+FACTOR_COLS = config.FACTOR_COLS
+TRADING_DAYS = config.TRADING_DAYS
 
 
 def _one_factor_col(factors_df: pd.DataFrame) -> str:
@@ -71,7 +73,7 @@ def ic_by_date(factors_df: pd.DataFrame, returns_df: pd.DataFrame) -> pd.Series:
     merged = _merge(factors_df, returns_df, factor_col)
 
     def _spearman(g: pd.DataFrame) -> float:
-        if len(g) < 20:
+        if len(g) < config.MIN_CROSS_SECTION:
             return np.nan
         if g[factor_col].nunique() < 2 or g["fwd_ret"].nunique() < 2:
             return np.nan
@@ -80,6 +82,33 @@ def ic_by_date(factors_df: pd.DataFrame, returns_df: pd.DataFrame) -> pd.Series:
     ic = merged.groupby("date", sort=True).apply(_spearman, include_groups=False)
     ic.name = factor_col
     return ic
+
+
+def ic_tstat(ic: pd.Series, nw_lags: int | None = None) -> float:
+    """IC 均值的 Newey-West t 值。
+
+    t = mean / sqrt(Var_NW(mean))，Var_NW(mean) = (γ̂_0 + 2Σ_{j=1..L}(1−j/(L+1))γ̂_j) / T，
+    其中 γ̂_j = Σ_t (x_t−μ)(x_{t+j}−μ) / T。默认滞后 L = int(4*(T/100)^(2/9))。
+    用 NW 而不是朴素 t，是因为日度 IC 有自相关，朴素 t 会高估显著性。
+    """
+    ic = ic.dropna()
+    T = len(ic)
+    if T < 2:
+        return np.nan
+    x = ic.to_numpy(dtype=float)
+    mu = x.mean()
+    xc = x - mu
+    if nw_lags is None:
+        nw_lags = max(1, int(4 * (T / 100) ** (2 / 9)))
+    L = min(int(nw_lags), T - 1)
+    var = (xc @ xc) / T  # γ̂_0
+    for j in range(1, L + 1):
+        gamma_j = (xc[j:] @ xc[: T - j]) / T
+        var += 2.0 * (1.0 - j / (L + 1)) * gamma_j
+    var_mean = var / T
+    if var_mean <= 0 or np.isnan(var_mean):
+        return np.nan
+    return float(mu / np.sqrt(var_mean))
 
 
 def calc_ic(factors_df: pd.DataFrame, returns_df: pd.DataFrame) -> dict:
@@ -104,8 +133,31 @@ def calc_ic(factors_df: pd.DataFrame, returns_df: pd.DataFrame) -> dict:
         "ic_mean": ic_mean,
         "icir": float(icir),
         "ic_win_rate": float((ic > 0).mean()),
+        "ic_t": float(ic_tstat(ic)),
         "n_days": int(len(ic)),
     }
+
+
+def ic_by_year(ic: pd.Series) -> pd.DataFrame:
+    """IC 序列按自然年分样本：每年一行 ic_mean/icir/ic_t/n_days。"""
+    ic = ic.dropna()
+    if ic.empty:
+        return pd.DataFrame(columns=["year", "n_days", "ic_mean", "icir", "ic_t"])
+    years = pd.to_datetime(ic.index.astype(str), format="%Y%m%d", errors="coerce").year
+    rows = []
+    for y, grp in ic.groupby(years):
+        y = int(y)
+        sd = grp.std()
+        rows.append(
+            {
+                "year": y,
+                "n_days": int(len(grp)),
+                "ic_mean": float(grp.mean()),
+                "icir": float(grp.mean() / sd) if sd and not np.isnan(sd) else np.nan,
+                "ic_t": float(ic_tstat(grp)),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def _annualize_daily(r: pd.Series) -> float:
@@ -136,7 +188,7 @@ def layer_daily(
 
     for date, g in merged.groupby("date", sort=True):
         # 股票太少时五组会切得很碎，这一天不用
-        if len(g) < n_groups * 20:
+        if len(g) < n_groups * config.MIN_CROSS_SECTION:
             continue
         g = g.copy()
         # 先排名再 qcut：避免因子大量打平时切不开
@@ -184,6 +236,124 @@ def layer_backtest(
     out["ls_ann"] = _annualize_daily(panel["ls"])
     out["n_days"] = int(len(panel))
     return out
+
+
+def sharpe_mdd(daily_ret: pd.Series) -> tuple[float, float]:
+    """多空日收益 → 夏普、最大回撤。夏普用日频年化（sqrt(252)），无风险利率 0。"""
+    r = daily_ret.dropna()
+    if len(r) < 2 or r.std() == 0 or np.isnan(r.std()):
+        return np.nan, np.nan
+    sharpe = float(r.mean() / r.std() * np.sqrt(TRADING_DAYS))
+    nav = (1.0 + r).cumprod()
+    mdd = float((nav / nav.cummax() - 1.0).min())
+    return sharpe, mdd
+
+
+def group_membership(
+    factors_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    n_groups: int = config.N_GROUPS,
+) -> dict:
+    """每个交易日一行：{group_label: set(ts_code)}，用于算换手。"""
+    factor_col = _one_factor_col(factors_df)
+    merged = _merge(factors_df, returns_df, factor_col)
+    labels = [f"G{i}" for i in range(1, n_groups + 1)]
+    membership: dict = {}
+    for date, g in merged.groupby("date", sort=True):
+        if len(g) < n_groups:
+            continue
+        g = g.copy()
+        g["group"] = pd.qcut(g[factor_col].rank(method="first"), q=n_groups, labels=labels)
+        membership[date] = {lab: set(g.loc[g["group"] == lab, "ts_code"]) for lab in labels}
+    return membership
+
+
+def daily_turnover(
+    factors_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    n_groups: int = config.N_GROUPS,
+) -> pd.Series:
+    """L-S 组合日换手率 τ_t = 0.5×(G1 换手 + G{n} 换手)。
+
+    单腿换手 = 1 − |G_t ∩ G_{t−1}| / |G_t|（等权、忽略价格漂移的近似）。
+    首个交易日无前一日 → NaN。
+    """
+    membership = group_membership(factors_df, returns_df, n_groups)
+    dates = sorted(membership.keys())
+    labels = [f"G{i}" for i in range(1, n_groups + 1)]
+    legs = [labels[0], labels[-1]]
+    out: dict = {}
+    for i, d in enumerate(dates):
+        if i == 0:
+            out[d] = np.nan
+            continue
+        prev, cur = membership[dates[i - 1]], membership[d]
+        fracs = []
+        for lab in legs:
+            c = cur[lab]
+            fracs.append(1.0 - len(prev[lab] & c) / len(c) if c else np.nan)
+        out[d] = float(np.nanmean(fracs)) if not np.isnan(fracs).all() else np.nan
+    return pd.Series(out, name="turnover")
+
+
+def apply_cost(panel: pd.DataFrame, turnover: pd.Series, cost_bps: float) -> pd.DataFrame:
+    """净多空日收益 ls_net = ls − τ × cost_bps/1e4。"""
+    out = panel.copy()
+    t = turnover.reindex(out.index)
+    out["ls_net"] = out["ls"] - t * (cost_bps / 1e4)
+    return out
+
+
+def cost_sensitivity(
+    factors_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    cost_grid: list[float] = config.COST_SENSITIVITY_GRID,
+    n_groups: int = config.N_GROUPS,
+) -> pd.DataFrame:
+    """不同往返成本下的净多空年化/夏普 + 平均换手。"""
+    panel = layer_daily(factors_df, returns_df, n_groups)
+    turnover = daily_turnover(factors_df, returns_df, n_groups)
+    rows = []
+    for bps in cost_grid:
+        p = apply_cost(panel, turnover, bps)
+        sharpe, _ = sharpe_mdd(p["ls_net"])
+        rows.append(
+            {
+                "cost_bps": bps,
+                "ls_ann_net": _annualize_daily(p["ls_net"]),
+                "sharpe_net": sharpe,
+                "mean_turnover": float(turnover.mean()),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def evaluate_factor(
+    name: str,
+    factors_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    n_groups: int = config.N_GROUPS,
+    cost_bps: float = config.COST_ROUND_TRIP_BPS,
+) -> dict:
+    """单因子/合成因子一套指标：IC、分层、gross vs net 多空年化与夏普、换手。"""
+    ic = calc_ic(factors_df, returns_df)
+    bt = layer_backtest(factors_df, returns_df, n_groups)
+    panel = layer_daily(factors_df, returns_df, n_groups)
+    turnover = daily_turnover(factors_df, returns_df, n_groups)
+    gross_sharpe, mdd = sharpe_mdd(panel["ls"]) if len(panel) else (np.nan, np.nan)
+    panel_net = apply_cost(panel, turnover, cost_bps) if len(panel) else panel
+    net_sharpe, _ = sharpe_mdd(panel_net["ls_net"]) if len(panel_net) else (np.nan, np.nan)
+    return {
+        "factor": name,
+        "n_days": bt["n_days"],
+        "rank_ic": ic["ic_mean"],
+        "ls_ann": bt["ls_ann"],
+        "ls_ann_net": _annualize_daily(panel_net["ls_net"]) if len(panel_net) else np.nan,
+        "sharpe": gross_sharpe,
+        "sharpe_net": net_sharpe,
+        "max_dd": mdd,
+        "mean_turnover": float(turnover.mean()),
+    }
 
 
 def plot_ic(
@@ -350,20 +520,29 @@ def summary(factors_df: pd.DataFrame, returns_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def make_daily_panel(factors_df: pd.DataFrame, prices_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """从日频价格算 1 日远期收益，并与因子表按主键对齐。
+def make_daily_panel(
+    factors_df: pd.DataFrame, prices_df: pd.DataFrame, horizon: int = 1
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """从日频价格算 h 日远期收益，并与因子表按主键对齐。
 
-    fwd_ret = 次日收盘 / 当日收盘 − 1，记在当日这一行上。
+    fwd_ret = close_{t+h} / close_t − 1（后复权价），记在信号日 t 这一行上。
     为什么：分层要「今天看到因子、拿到明天收益」，收益必须对齐到信号日。
     """
+    from my_data_prep import hfq_prices
+
     px = prices_df.copy()
     if "trade_date" in px.columns and "date" not in px.columns:
         px = px.rename(columns={"trade_date": "date"})
     px["date"] = px["date"].astype(str)
+    # 后复权：fwd_ret 用 hfq 收盘，消除分红送股假跳空
+    px = hfq_prices(px)
+    # 只保留可交易行（停牌/退市/涨跌停/ST/新股已被 data_prep 标为不可交易）
+    if "tradable" in px.columns:
+        px = px[px["tradable"]]
     px = px.sort_values(["ts_code", "date"])
 
-    # 按股票把下一日收盘挪到今天：缺下一交易日（停牌末段、退市）则为空
-    px["close_next"] = px.groupby("ts_code", sort=False)["close"].shift(-1)
+    # 按股票把未来第 h 日收盘挪到今天：缺下一交易日（停牌末段、退市）则为空
+    px["close_next"] = px.groupby("ts_code", sort=False)["close"].shift(-horizon)
     px["fwd_ret"] = px["close_next"] / px["close"] - 1
     returns_df = px[["date", "ts_code", "fwd_ret"]]
 
@@ -376,8 +555,58 @@ def make_daily_panel(factors_df: pd.DataFrame, prices_df: pd.DataFrame) -> tuple
     return fac, returns_df
 
 
+def ic_decay(
+    factors_df: pd.DataFrame,
+    prices_df: pd.DataFrame,
+    horizons: list[int] = config.HORIZONS,
+) -> pd.DataFrame:
+    """不同持有期（1/5/10/20 日）的 IC 衰减：每持有期一行 ic_mean/icir/ic_t/n_days。"""
+    rows = []
+    for h in horizons:
+        fac, rets = make_daily_panel(factors_df, prices_df, horizon=h)
+        ic = calc_ic(fac, rets)
+        rows.append({"horizon": h, **ic})
+    return pd.DataFrame(rows)
+
+
+def industry_sensitivity(
+    clean_with: pd.DataFrame,
+    clean_without: pd.DataFrame,
+    prices_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """有/无行业中性化的对照：每个因子两套 ic_mean / ls_ann 及差值。
+
+    行业是 stock_basic 当前快照（非历史时点），此对照量化「行业快照」对结果的影响。
+    """
+    rows = []
+    for col in FACTOR_COLS:
+        fw, rw = make_daily_panel(clean_with[["date", "ts_code", col]], prices_df)
+        fo, ro = make_daily_panel(clean_without[["date", "ts_code", col]], prices_df)
+        ic_w = calc_ic(fw, rw)["ic_mean"]
+        ic_o = calc_ic(fo, ro)["ic_mean"]
+        ls_w = layer_backtest(fw, rw)["ls_ann"]
+        ls_o = layer_backtest(fo, ro)["ls_ann"]
+        rows.append(
+            {
+                "factor": col,
+                "ic_mean_with": ic_w,
+                "ic_mean_without": ic_o,
+                "ic_delta": ic_w - ic_o,
+                "ls_ann_with": ls_w,
+                "ls_ann_without": ls_o,
+                "ls_delta": ls_w - ls_o,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def main() -> None:
+    #连续很多天的截面，同一截面所有股票，多种因子各自的数值，组成的表格
+    #     一行是一天一只股票。列：date、ts_code（股票代码）、alpha6 / alpha12 / alpha23。
+    # 主键（能唯一标出一行的列）是 date + ts_code。
     factors = pd.read_parquet(DATA_DIR / "factors_clean.parquet")
+    
+    # 列：trade_date、ts_code、开高低收、成交量、复权因子、是否可交易。
     prices = pd.read_parquet(DATA_DIR / "prices.parquet")
     fac, rets = make_daily_panel(factors, prices)
     table = summary(fac, rets)
@@ -387,6 +616,7 @@ def main() -> None:
         "n_days",
         "ic_mean",
         "icir",
+        "ic_t",
         "ic_win_rate",
         "G1_ann",
         "G2_ann",
@@ -396,6 +626,41 @@ def main() -> None:
         "ls_ann",
     ]
     print(table[show_cols].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+
+    print(f"\n成本（默认往返 {config.COST_ROUND_TRIP_BPS:.0f} bps）— gross vs net 多空:")
+    net_rows = [evaluate_factor(col, fac[["date", "ts_code", col]], rets) for col in FACTOR_COLS]
+    net_df = pd.DataFrame(net_rows)
+    net_cols = ["factor", "ls_ann", "ls_ann_net", "sharpe", "sharpe_net", "mean_turnover"]
+    print(net_df[net_cols].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+
+    print("\nIC 衰减（持有期 1/5/10/20 日）:")
+    decay_rows = []
+    for col in FACTOR_COLS:
+        d = ic_decay(fac[["date", "ts_code", col]], prices, config.HORIZONS)
+        decay_rows.append(d.assign(factor=col))
+    decay = pd.concat(decay_rows, ignore_index=True)
+    print(
+        decay[["factor", "horizon", "n_days", "ic_mean", "icir", "ic_t"]]
+        .to_string(index=False, float_format=lambda x: f"{x: .4f}")
+    )
+
+    print("\n分年子样本（每年 IC 均值 / t 值）:")
+    sub_rows = []
+    for col in FACTOR_COLS:
+        ic = ic_by_date(fac[["date", "ts_code", col]], rets)
+        sub_rows.append(ic_by_year(ic).assign(factor=col))
+    sub = pd.concat(sub_rows, ignore_index=True)
+    print(
+        sub[["factor", "year", "n_days", "ic_mean", "icir", "ic_t"]]
+        .to_string(index=False, float_format=lambda x: f"{x: .4f}")
+    )
+
+    noind_path = DATA_DIR / "factors_clean_noind.parquet"
+    if noind_path.exists():
+        clean_noind = pd.read_parquet(noind_path)
+        print("\n行业中性化敏感性（有 vs 无行业，同一套市值中性化）:")
+        sens = industry_sensitivity(factors, clean_noind, prices)
+        print(sens.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
 
     print("\n画 IC / 回测曲线 →", PLOTS_DIR)
     for col in FACTOR_COLS:
@@ -407,7 +672,7 @@ def main() -> None:
     print("- IC 均值常见讨论区间大约 0.02~0.05；样本短时可以落在区间外。")
     print("- IC 图：橙线接近表里的 ic_mean；累计 IC 长期往上通常更好。")
     print("- 分层：若因子正向，G5 年化应高于 G1；反向则相反。")
-    print("- 本版不扣费；净值图只有一条 L-S 虚线。")
+    print("- 净值图为不扣费的毛收益；扣费后看上面的 gross vs net 表。")
 
 
 if __name__ == "__main__":

@@ -25,9 +25,10 @@ prices.parquet、meta.parquet。
 已知局限
 ----
 - 行业是下载当日的快照，不是历史上每一天真实所属行业（会有少量错位）
-- tradable 只用「有成交且收盘价有效」的简单规则，尚未做涨跌停 / ST / 新股过滤
+- tradable 五条规则：停牌(vol=0)/退市(close 空或 0)/涨跌停/ST/新股(<180 天)；
+  ST 用 stock_basic.name 当前快照近似，非历史 ST 状态
 - 未限制为沪深300成分；默认导出本地 daily 日期窗口内的全部 A 股日线
-- amount 不写入 prices（与仓库导出一致）；需要时可再从 daily 读取
+- amount（成交额，千元）写入 prices，供因子计算使用（分红送股稳健）
 """
 
 from __future__ import annotations
@@ -36,18 +37,10 @@ from pathlib import Path
 
 import pandas as pd
 
-# ---------------------------------------------------------------------------
-# 路径与日期窗口：改这里即可，不必改下面函数
-# ---------------------------------------------------------------------------
-ROOT = Path(__file__).resolve().parent
-# 本地 Tushare 落盘目录（你已有的那份）
-RAW_DIR = ROOT.parent / "tushare_data" / "stock_data_v1_20180101_20241231"
-# 整理后的输出目录
-OUT_DIR = ROOT / "data"
+from config import DATA_DIR as OUT_DIR
+from config import END_DATE, IPO_MIN_DAYS, LIMIT_PCT, RAW_DIR, START_DATE, ST_NAME_RE
 
-# 只导出这段日期，减轻内存；想要全量可改成 None
-START_DATE = "20190101"
-END_DATE = "20231231"
+ROOT = Path(__file__).resolve().parent
 
 # 仓库 meta 里那 15 个每日资料列（名字必须一致，方便以后对接清洗模块）
 META_BASIC_COLS = [
@@ -80,9 +73,9 @@ def _as_yyyymmdd(series: pd.Series) -> pd.Series:
 
 
 def load_daily(path: Path) -> pd.DataFrame:
-    """读取日线，并只留下 prices 需要的价量列。"""
+    """读取日线，并只留下 prices 需要的价量列（含成交额 amount）。"""
     df = pd.read_parquet(path)
-    need = ["ts_code", "trade_date", "open", "high", "low", "close", "vol"]
+    need = ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount", "pct_chg"]
     missing = [c for c in need if c not in df.columns]
     if missing:
         raise ValueError(f"daily 缺少列: {missing}")
@@ -121,16 +114,50 @@ def load_daily_basic(path: Path) -> pd.DataFrame:
     return out
 
 
-def load_industry_map(path: Path) -> pd.Series:
-    """从 stock_basic 得到 股票代码 -> 行业名。
+def load_stock_meta(path: Path) -> pd.DataFrame:
+    """从 stock_basic 得到 股票静态信息：industry / list_date / name。
 
-    对应仓库 meta 的 industry 列。
-    局限：这是名单快照，不是历史时点行业。
+    对应仓库 meta 的 industry 列，外加 list_date（新股过滤）与 name（ST 识别）。
+    局限：这是名单快照，不是历史时点行业，也不是历史 ST 状态。
     """
-    df = pd.read_parquet(path, columns=["ts_code", "industry"])
-    # 同一代码若有多行，保留最后一行即可
-    s = df.drop_duplicates(subset=["ts_code"], keep="last").set_index("ts_code")["industry"]
-    return s
+    df = pd.read_parquet(path, columns=["ts_code", "industry", "list_date", "name"])
+    # 同一代码若有多行，保留最后一行
+    return df.drop_duplicates(subset=["ts_code"], keep="last").reset_index(drop=True)
+
+
+def compute_tradable(prices: pd.DataFrame, stock_meta: pd.DataFrame) -> pd.Series:
+    """五条可交易规则，True = 可交易（对齐上游 _compute_tradable）。
+
+    1. 停牌   —— volume == 0
+    2. 退市   —— close NaN 或 0
+    3. 涨跌停 —— pct_chg.abs() > LIMIT_PCT 且收盘贴住当日 high 或 low
+    4. ST     —— 名称以 ST/*ST 开头（当前快照名）
+    5. 新股   —— 上市不足 IPO_MIN_DAYS 个日历日
+    """
+    close = prices["close"]
+    high = prices["high"]
+    low = prices["low"]
+
+    suspended = prices["volume"] == 0
+    delisted = close.isna() | (close == 0)
+
+    large_move = prices["pct_chg"].abs() > LIMIT_PCT
+    at_high = (high - close).abs() <= high.abs() * 1e-4
+    at_low = (close - low).abs() <= low.abs() * 1e-4
+    limit_hit = large_move & (at_high | at_low)
+
+    meta = stock_meta.set_index("ts_code")
+    name = prices["ts_code"].map(meta["name"])
+    is_st = name.astype(str).str.match(ST_NAME_RE, na=False)
+
+    list_date = prices["ts_code"].map(meta["list_date"])
+    td = pd.to_datetime(prices["trade_date"].astype(str), format="%Y%m%d", errors="coerce")
+    ld = pd.to_datetime(list_date.astype(str), format="%Y%m%d", errors="coerce")
+    age_days = (td - ld).dt.days
+    is_new = (age_days < IPO_MIN_DAYS).fillna(False)
+
+    not_tradable = suspended | delisted | limit_hit | is_st | is_new
+    return ~not_tradable
 
 
 def filter_date_range(df: pd.DataFrame, start: str | None, end: str | None) -> pd.DataFrame:
@@ -143,14 +170,13 @@ def filter_date_range(df: pd.DataFrame, start: str | None, end: str | None) -> p
     return out
 
 
-def build_prices(daily: pd.DataFrame, adj: pd.DataFrame) -> pd.DataFrame:
+def build_prices(daily: pd.DataFrame, adj: pd.DataFrame, stock_meta: pd.DataFrame) -> pd.DataFrame:
     """拼出与 Parsnip77 同结构的 prices 表。"""
     # 左连接：以有行情的行为准；缺复权因子时 adj_factor 为空，后面算因子时再处理
     prices = daily.merge(adj, on=["ts_code", "trade_date"], how="left")
 
-    # 简单可交易标记（仓库还有涨跌停/ST/新股等，这里先留接口）
-    # True = 当天至少发生过成交，且收盘价有效
-    prices["tradable"] = (prices["volume"] > 0) & (prices["close"].notna()) & (prices["close"] > 0)
+    # 可交易标记：停牌/退市/涨跌停/ST/新股 五条规则
+    prices["tradable"] = compute_tradable(prices, stock_meta)
 
     # 列顺序与仓库导出保持一致，方便肉眼对照
     cols = [
@@ -161,15 +187,30 @@ def build_prices(daily: pd.DataFrame, adj: pd.DataFrame) -> pd.DataFrame:
         "low",
         "close",
         "volume",  # 对应仓库 prices.volume（由 Tushare vol 改名）
+        "amount",  # 成交额（千元）；因子量改用它，分红送股稳健
         "adj_factor",  # 对应仓库 prices.adj_factor
-        "tradable",  # 对应仓库 prices.tradable（规则更简单）
+        "tradable",  # 对应仓库 prices.tradable
     ]
     return prices[cols]
 
 
-def build_meta(basic: pd.DataFrame, industry: pd.Series) -> pd.DataFrame:
+def hfq_prices(prices: pd.DataFrame) -> pd.DataFrame:
+    """后复权价格：open/high/low/close 乘以 adj_factor，返回副本。
+
+    为什么：分红送股会在原始价上留假跳空，因子和收益都用后复权价才能消除。
+    adj_factor 缺失的行，四个价列置 NaN（下游会自然丢弃）。
+    非价列（amount/volume/tradable）原样保留。
+    """
+    out = prices.copy()
+    for col in ["open", "high", "low", "close"]:
+        out[col] = out[col] * out["adj_factor"]
+    return out
+
+
+def build_meta(basic: pd.DataFrame, stock_meta: pd.DataFrame) -> pd.DataFrame:
     """拼出与 Parsnip77 同结构的 meta 表。"""
     meta = basic.copy()
+    industry = stock_meta.set_index("ts_code")["industry"]
     # 把静态行业贴到每一天每一只股票上 → 仓库 meta.industry
     meta["industry"] = meta["ts_code"].map(industry)
     # 没有行业名时标成「其他」，避免后面做行业处理时全是空
@@ -186,7 +227,7 @@ def main() -> None:
     daily = load_daily(RAW_DIR / "daily.parquet")
     adj = load_adj_factor(RAW_DIR / "adj_factor.parquet")
     basic = load_daily_basic(RAW_DIR / "daily_basic.parquet")
-    industry = load_industry_map(RAW_DIR / "stock_basic.parquet")
+    stock_meta = load_stock_meta(RAW_DIR / "stock_basic.parquet")
 
     print("按日期窗口过滤...")
     daily = filter_date_range(daily, START_DATE, END_DATE)
@@ -194,8 +235,8 @@ def main() -> None:
     basic = filter_date_range(basic, START_DATE, END_DATE)
 
     print("组装 prices / meta...")
-    prices = build_prices(daily, adj)
-    meta = build_meta(basic, industry)
+    prices = build_prices(daily, adj, stock_meta)
+    meta = build_meta(basic, stock_meta)
 
     prices_path = OUT_DIR / "prices.parquet"
     meta_path = OUT_DIR / "meta.parquet"

@@ -41,22 +41,21 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import config
 from my_evaluate import (
     FACTOR_COLS,
     PLOTS_DIR,
-    TRADING_DAYS,
-    calc_ic,
+    cost_sensitivity,
+    evaluate_factor,
     ic_by_date,
-    layer_backtest,
-    layer_daily,
     make_daily_panel,
     plot_ic,
     plot_layer_backtest,
 )
 
 ROOT = Path(__file__).resolve().parent
-DATA_DIR = ROOT / "data"
-ROLL_DAYS = TRADING_DAYS
+DATA_DIR = config.DATA_DIR
+ROLL_DAYS = config.ROLL_DAYS
 
 
 def rolling_ic_weights(ic_wide: pd.DataFrame, window: int = ROLL_DAYS) -> pd.DataFrame:
@@ -86,35 +85,92 @@ def build_composite(day_factors: pd.DataFrame, weights: pd.DataFrame) -> pd.Data
     return fac[["date", "ts_code", "composite"]]
 
 
-def _sharpe_mdd(daily_ret: pd.Series) -> tuple[float, float]:
-    """多空日收益 → 夏普、最大回撤。
+def factor_corr_matrix(
+    day_fac: pd.DataFrame, factor_cols: list[str] = config.FACTOR_COLS
+) -> pd.DataFrame:
+    """三因子截面 Spearman 相关矩阵，跨日取平均。"""
+    corrs = []
+    for _, g in day_fac.groupby("date", sort=True):
+        g = g[factor_cols].dropna()
+        if len(g) < 3:
+            continue
+        corrs.append(g.corr(method="spearman"))
+    if not corrs:
+        return pd.DataFrame(index=factor_cols, columns=factor_cols, dtype=float)
+    avg = corrs[0].copy()
+    for c in corrs[1:]:
+        avg = avg + c
+    return avg / len(corrs)
 
-    夏普用日频年化（sqrt(252)），无风险利率取 0。
-    最大回撤是累计净值相对历史高点的最大跌幅，负数。
+
+def equal_weight_composite(
+    day_fac: pd.DataFrame, factor_cols: list[str] = config.FACTOR_COLS
+) -> pd.DataFrame:
+    """等权合成：每个因子先截面 z-score 再取均值。返回 [date, ts_code, composite]。"""
+    df = day_fac[["date", "ts_code", *factor_cols]].copy()
+    for c in factor_cols:
+        mu = df.groupby("date")[c].transform("mean")
+        sd = df.groupby("date")[c].transform("std").replace(0, np.nan)
+        df[c] = (df[c] - mu) / sd
+    df = df.dropna(subset=factor_cols)
+    out = df[["date", "ts_code"]].copy()
+    out["composite"] = df[factor_cols].mean(axis=1)
+    return out
+
+
+def rolling_ols_composite(
+    day_fac: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    factor_cols: list[str] = config.FACTOR_COLS,
+    window: int = config.OLS_WINDOW,
+) -> pd.DataFrame:
+    """滚动 OLS 合成：每预测日 t 用 [t-window, t-1] 的因子对 fwd_ret 做 lstsq，
+    得 beta，今日分数 = X_t @ beta，截面 z-score。返回 [date, ts_code, composite]。
+
+    为什么训练窗不含 t：t 的 fwd_ret 要到 t+1 才知道，含进去就是前视。
     """
-    r = daily_ret.dropna()
-    if len(r) < 2 or r.std() == 0 or np.isnan(r.std()):
-        return np.nan, np.nan
-    sharpe = float(r.mean() / r.std() * np.sqrt(TRADING_DAYS))
-    nav = (1.0 + r).cumprod()
-    mdd = float((nav / nav.cummax() - 1.0).min())
-    return sharpe, mdd
+    merged = day_fac[["date", "ts_code", *factor_cols]].merge(
+        returns_df[["date", "ts_code", "fwd_ret"]],
+        on=["date", "ts_code"],
+        how="inner",
+    ).dropna(subset=[*factor_cols, "fwd_ret"])
 
+    # 按 date 排序后，每个日期的行连续；用切片取训练窗，避免逐日 concat
+    merged = merged.sort_values("date").reset_index(drop=True)
+    date_arr = merged["date"].to_numpy()
+    unique_dates, counts = np.unique(date_arr, return_counts=True)
+    starts = np.cumsum(counts) - counts  # 每个日期在排序序列里的起始行号
 
-def evaluate_one(name: str, factors_df: pd.DataFrame, returns_df: pd.DataFrame) -> dict:
-    """和单因子同一套 IC、分层；额外给出夏普和最大回撤。"""
-    ic = calc_ic(factors_df, returns_df)
-    bt = layer_backtest(factors_df, returns_df)
-    panel = layer_daily(factors_df, returns_df)
-    sharpe, mdd = _sharpe_mdd(panel["ls"]) if len(panel) else (np.nan, np.nan)
-    return {
-        "factor": name,
-        "n_days": bt["n_days"],
-        "rank_ic": ic["ic_mean"],
-        "ls_ann": bt["ls_ann"],
-        "sharpe": sharpe,
-        "max_dd": mdd,
-    }
+    if window >= len(unique_dates):
+        return pd.DataFrame(columns=["date", "ts_code", "composite"])
+
+    X_all = merged[factor_cols].to_numpy(dtype=float)
+    y_all = merged["fwd_ret"].to_numpy(dtype=float)
+    codes_all = merged["ts_code"].to_numpy()
+
+    records: list[dict] = []
+    for i in range(window, len(unique_dates)):
+        # 训练窗 = 行号 [starts[i-window], starts[i])，即 dates[i-window : i]
+        lo, hi = starts[i - window], starts[i]
+        X = X_all[lo:hi]
+        y = y_all[lo:hi]
+        if X.shape[0] < len(factor_cols) + 2:
+            continue
+        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+        p0, p1 = starts[i], starts[i] + counts[i]
+        scores = X_all[p0:p1] @ beta
+        for k in range(p0, p1):
+            records.append(
+                {"date": unique_dates[i], "ts_code": codes_all[k], "composite": float(scores[k - p0])}
+            )
+
+    if not records:
+        return pd.DataFrame(columns=["date", "ts_code", "composite"])
+    out = pd.DataFrame(records)
+    mu = out.groupby("date")["composite"].transform("mean")
+    sd = out.groupby("date")["composite"].transform("std").replace(0, np.nan)
+    out["composite"] = (out["composite"] - mu) / sd
+    return out
 
 
 def main() -> None:
@@ -122,36 +178,53 @@ def main() -> None:
     prices = pd.read_parquet(DATA_DIR / "prices.parquet")
     day_fac, returns_df = make_daily_panel(factors, prices)
 
+    print("三因子截面 Spearman 相关矩阵（跨日平均）:")
+    print(factor_corr_matrix(day_fac).to_string(float_format=lambda x: f"{x: .4f}"))
+
+    # 三种合成
     ic_cols = {}
     for col in FACTOR_COLS:
         ic_cols[col] = ic_by_date(day_fac[["date", "ts_code", col]], returns_df)
     ic_wide = pd.DataFrame(ic_cols).sort_index()
 
-    weights = rolling_ic_weights(ic_wide, ROLL_DAYS)
-    composite = build_composite(day_fac, weights)
-    # 只在合成因子有定义的交易日上比较，否则单因子会多出没有权重的那段
-    keep_dates = set(composite["date"].unique())
+    composites = {
+        "ic_weighted": build_composite(day_fac, rolling_ic_weights(ic_wide, ROLL_DAYS)),
+        "equal_weight": equal_weight_composite(day_fac),
+        "rolling_ols": rolling_ols_composite(day_fac, returns_df, window=config.OLS_WINDOW),
+    }
+    # 三种合成共有交易日上对比，保证公平
+    keep_dates = set.intersection(*(set(c["date"].unique()) for c in composites.values()))
+    composites = {k: v[v["date"].isin(keep_dates)] for k, v in composites.items()}
     day_fac = day_fac[day_fac["date"].isin(keep_dates)]
     returns_df = returns_df[returns_df["date"].isin(keep_dates)]
 
     rows = []
     for col in FACTOR_COLS:
-        rows.append(evaluate_one(col, day_fac[["date", "ts_code", col]], returns_df))
-    rows.append(evaluate_one("composite", composite, returns_df))
+        rows.append(evaluate_factor(col, day_fac[["date", "ts_code", col]], returns_df))
+    for name, comp in composites.items():
+        rows.append(evaluate_factor(name, comp, returns_df))
     table = pd.DataFrame(rows)
 
-    print(f"对比交易日数: {table['n_days'].iloc[0] if len(table) else 0}")
-    print(f"权重样本: 滚动 {ROLL_DAYS} 个交易日 RankIC 均值，分母为 |IC| 之和")
-    show = ["factor", "n_days", "rank_ic", "ls_ann", "sharpe", "max_dd"]
+    print(f"\n对比交易日数: {table['n_days'].iloc[0] if len(table) else 0}")
+    print(f"成本: 默认往返 {config.COST_ROUND_TRIP_BPS:.0f} bps，净 = 毛 - 换手 × bps")
+    show = [
+        "factor", "n_days", "rank_ic", "ls_ann", "ls_ann_net",
+        "sharpe", "sharpe_net", "max_dd", "mean_turnover",
+    ]
     print(table[show].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+
+    print("\n成本敏感性（ic_weighted，往返 bps → 净多空年化 / 夏普）:")
+    sens = cost_sensitivity(composites["ic_weighted"], returns_df)
+    print(sens.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
 
     print("\n画 IC / 回测曲线 →", PLOTS_DIR)
     for col in FACTOR_COLS:
         one = day_fac[["date", "ts_code", col]]
         plot_ic(ic_by_date(one, returns_df), factor_name=col)
         plot_layer_backtest(one, returns_df, factor_name=col)
-    plot_ic(ic_by_date(composite, returns_df), factor_name="composite")
-    plot_layer_backtest(composite, returns_df, factor_name="composite")
+    ic_comp = composites["ic_weighted"]
+    plot_ic(ic_by_date(ic_comp, returns_df), factor_name="composite")
+    plot_layer_backtest(ic_comp, returns_df, factor_name="composite")
 
 
 if __name__ == "__main__":
