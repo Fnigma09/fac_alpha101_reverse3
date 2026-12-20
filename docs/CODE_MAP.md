@@ -84,26 +84,24 @@ main()
 
 ## 4. `my_evaluate.py`
 
-不改因子，只评估。**日频、持有 1 天、后复权、消费可交易、给 gross vs net**。
+不改因子，只评估。**持有期 `config.HOLDING_DAYS`（默认 5 日、非重叠调仓）、后复权、消费可交易、给 gross vs net**。
 
 ```text
 main()
-├── make_daily_panel(factors, prices, horizon=1)   hfq + tradable 过滤 → fwd_ret
-├── summary()               alpha6/12/23 各跑一遍 IC + 分层
-│   ├── calc_ic()           Spearman → ic_mean/icir/ic_t/ic_win_rate/n_days
-│   │   └── ic_tstat()      Newey-West t 值
-│   └── layer_backtest()    每日 5 组等权，年化
-├── evaluate_factor()       IC + 分层 + gross vs net + 换手（供 main 和 my_combine 用）
-│   ├── layer_daily()       分组的日收益面板
-│   ├── daily_turnover()    L-S 日换手
-│   │   └── group_membership()  每日 {组: 股票集合}
-│   ├── apply_cost()        ls_net = ls − τ × bps
-│   └── sharpe_mdd()        夏普 + 最大回撤
-├── ic_decay()              1/5/10/20 日持有期 IC 衰减
+├── make_daily_panel(factors, prices, horizon)   hfq + tradable 过滤 → h 日 fwd_ret
+├── calc_ic()               Spearman → ic_mean/icir/ic_t/ic_win_rate/n_days
+│   └── ic_tstat()          Newey-West t 值
+├── horizon_backtest()      非重叠 h 日回测：毛/净年化、毛/净夏普、回撤、换手
+│   └── horizon_ls_panel()  每 h 日调仓一次 → ls_gross + 两腿换手（非重叠）
+├── net_sharpe_by_horizon() 持有期网格 × 净成本 → 净夏普（选持有期用）
+│   └── horizon_backtest()
+├── evaluate_factor()       IC + gross vs net（供 main 和 my_combine 用）
+├── cost_sensitivity()      不同往返 bps 的净多空年化/夏普
+├── ic_decay()              1/5/10/20 日持有期毛 IC 衰减
 ├── ic_by_year()            分年 IC 均值/ICIR/t 值
-├── industry_sensitivity()  有/无行业中性化对照
-├── plot_ic()               日度 IC 柱 + 累计 IC
-└── plot_layer_backtest()   G1…G5 + L-S 净值
+├── industry_sensitivity()  有/无行业中性化对照（h 日）
+├── plot_ic()               h 日 IC 柱 + 累计 IC
+└── plot_layer_backtest()   1 日 G1…G5 + L-S 净值（参考图）
 ```
 
 读入：`factors_clean.parquet`、`factors_clean_noind.parquet`、`prices.parquet`。  
@@ -113,18 +111,19 @@ main()
 
 ## 5. `my_combine.py`
 
-在日频因子上合成，再调用 `my_evaluate.py` 的同一套评估。
+在日频因子上合成（收益口径 = 持有期 `config.HOLDING_DAYS`），再调用 `my_evaluate.py` 的同一套评估。
 
 ```text
 main()
 ├── factor_corr_matrix()      三因子截面 Spearman 相关矩阵（跨日平均）
-├── ic_by_date()              三个因子各一条日度 RankIC
+├── ic_by_date()              三个因子各一条 h 日 RankIC
 ├── rolling_ic_weights()      过去 252 日 IC 均值 / |IC| 之和（shift(1)）
 ├── build_composite()         IC 加权 → composite
 ├── equal_weight_composite()  各因子截面 z-score 后取均值
 ├── rolling_ols_composite()   过去 252 日因子对 fwd_ret 滚动 OLS（切片，防前视）
 ├── evaluate_factor()         单因子 + 三种合成各一次（gross vs net）
 ├── cost_sensitivity()        不同往返 bps 的净多空年化/夏普
+├── net_sharpe_by_horizon()   持有期网格（ic_weighted）→ 净夏普
 ├── plot_ic()                 单因子 + composite 各一张 IC 图
 └── plot_layer_backtest()     单因子 + composite 各一张净值图
 ```

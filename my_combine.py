@@ -49,6 +49,7 @@ from my_evaluate import (
     evaluate_factor,
     ic_by_date,
     make_daily_panel,
+    net_sharpe_by_horizon,
     plot_ic,
     plot_layer_backtest,
 )
@@ -176,12 +177,13 @@ def rolling_ols_composite(
 def main() -> None:
     factors = pd.read_parquet(DATA_DIR / "factors_clean.parquet")
     prices = pd.read_parquet(DATA_DIR / "prices.parquet")
-    day_fac, returns_df = make_daily_panel(factors, prices)
+    H = config.HOLDING_DAYS
+    day_fac, returns_df = make_daily_panel(factors, prices, horizon=H)
 
     print("三因子截面 Spearman 相关矩阵（跨日平均）:")
     print(factor_corr_matrix(day_fac).to_string(float_format=lambda x: f"{x: .4f}"))
 
-    # 三种合成
+    # 三种合成（收益口径 = H 日）
     ic_cols = {}
     for col in FACTOR_COLS:
         ic_cols[col] = ic_by_date(day_fac[["date", "ts_code", col]], returns_df)
@@ -196,16 +198,15 @@ def main() -> None:
     keep_dates = set.intersection(*(set(c["date"].unique()) for c in composites.values()))
     composites = {k: v[v["date"].isin(keep_dates)] for k, v in composites.items()}
     day_fac = day_fac[day_fac["date"].isin(keep_dates)]
-    returns_df = returns_df[returns_df["date"].isin(keep_dates)]
 
     rows = []
     for col in FACTOR_COLS:
-        rows.append(evaluate_factor(col, day_fac[["date", "ts_code", col]], returns_df))
+        rows.append(evaluate_factor(col, day_fac[["date", "ts_code", col]], prices))
     for name, comp in composites.items():
-        rows.append(evaluate_factor(name, comp, returns_df))
+        rows.append(evaluate_factor(name, comp, prices))
     table = pd.DataFrame(rows)
 
-    print(f"\n对比交易日数: {table['n_days'].iloc[0] if len(table) else 0}")
+    print(f"\n持有周期 {H} 日（非重叠），对比交易日数: {table['n_days'].iloc[0] if len(table) else 0}")
     print(f"成本: 默认往返 {config.COST_ROUND_TRIP_BPS:.0f} bps，净 = 毛 - 换手 × bps")
     show = [
         "factor", "n_days", "rank_ic", "ls_ann", "ls_ann_net",
@@ -214,17 +215,23 @@ def main() -> None:
     print(table[show].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
 
     print("\n成本敏感性（ic_weighted，往返 bps → 净多空年化 / 夏普）:")
-    sens = cost_sensitivity(composites["ic_weighted"], returns_df)
+    sens = cost_sensitivity(composites["ic_weighted"], prices)
     print(sens.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+
+    print(f"\n持有期选择（ic_weighted，往返 {config.COST_ROUND_TRIP_BPS:.0f} bps）— 净夏普随持有期:")
+    print(
+        net_sharpe_by_horizon(composites["ic_weighted"], prices)
+        .to_string(index=False, float_format=lambda x: f"{x: .4f}")
+    )
 
     print("\n画 IC / 回测曲线 →", PLOTS_DIR)
     for col in FACTOR_COLS:
         one = day_fac[["date", "ts_code", col]]
         plot_ic(ic_by_date(one, returns_df), factor_name=col)
-        plot_layer_backtest(one, returns_df, factor_name=col)
+        plot_layer_backtest(one, make_daily_panel(one, prices, horizon=1)[1], factor_name=col)
     ic_comp = composites["ic_weighted"]
     plot_ic(ic_by_date(ic_comp, returns_df), factor_name="composite")
-    plot_layer_backtest(ic_comp, returns_df, factor_name="composite")
+    plot_layer_backtest(ic_comp, make_daily_panel(ic_comp, prices, horizon=1)[1], factor_name="composite")
 
 
 if __name__ == "__main__":

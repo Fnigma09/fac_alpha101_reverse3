@@ -308,25 +308,143 @@ def apply_cost(panel: pd.DataFrame, turnover: pd.Series, cost_bps: float) -> pd.
     return out
 
 
-def cost_sensitivity(
+def _annualize_hday(r: pd.Series, horizon: int) -> float:
+    """把非重叠 h 日收益复利成年化。"""
+    r = r.dropna()
+    n = len(r)
+    if n == 0:
+        return np.nan
+    growth = float((1.0 + r).prod())
+    if growth <= 0:
+        return np.nan
+    return growth ** (config.TRADING_DAYS / (horizon * n)) - 1.0
+
+
+def _sharpe_hday(r: pd.Series, horizon: int) -> float:
+    """非重叠 h 日收益的年化夏普：mean/std × sqrt(252/h)。"""
+    r = r.dropna()
+    if len(r) < 2 or r.std() == 0 or np.isnan(r.std()):
+        return np.nan
+    return float(r.mean() / r.std() * np.sqrt(config.TRADING_DAYS / horizon))
+
+
+def horizon_ls_panel(
     factors_df: pd.DataFrame,
-    returns_df: pd.DataFrame,
-    cost_grid: list[float] = config.COST_SENSITIVITY_GRID,
+    prices_df: pd.DataFrame,
+    horizon: int,
     n_groups: int = config.N_GROUPS,
 ) -> pd.DataFrame:
-    """不同往返成本下的净多空年化/夏普 + 平均换手。"""
-    panel = layer_daily(factors_df, returns_df, n_groups)
-    turnover = daily_turnover(factors_df, returns_df, n_groups)
+    """非重叠持有期：每 horizon 个交易日调仓一次、持有 horizon 天。
+
+    返回 DataFrame（索引=调仓日），列 = ls_gross（h 日毛多空收益）、
+    turnover_2leg（相对上次有效调仓的两腿换手）。
+    为什么非重叠：重叠的 h 日收益不能当日记收益逐日复利，会把年化/夏普算错。
+    """
+    factor_col = _one_factor_col(factors_df)
+    fac, rets = make_daily_panel(factors_df, prices_df, horizon=horizon)
+    merged = fac.merge(rets, on=["date", "ts_code"], how="inner").dropna(
+        subset=[factor_col, "fwd_ret"]
+    )
+    labels = [f"G{i}" for i in range(1, n_groups + 1)]
+    dates = sorted(merged["date"].unique())
+    rebal = dates[::horizon]  # 非重叠调仓日
+    rows = []
+    prev_groups = None
+    for d in rebal:
+        g = merged[merged["date"] == d]
+        if len(g) < n_groups * config.MIN_CROSS_SECTION:
+            prev_groups = None
+            continue
+        g = g.copy()
+        g["group"] = pd.qcut(g[factor_col].rank(method="first"), q=n_groups, labels=labels)
+        grp_mean = g.groupby("group", observed=True)["fwd_ret"].mean()
+        if len(grp_mean) < n_groups:
+            prev_groups = None
+            continue
+        ls_gross = float(grp_mean[labels[-1]] - grp_mean[labels[0]])
+        groups = {lab: set(g.loc[g["group"] == lab, "ts_code"]) for lab in labels}
+        if prev_groups is None:
+            turnover = np.nan
+        else:
+            fracs = []
+            for lab in [labels[0], labels[-1]]:
+                cur = groups[lab]
+                fracs.append(1.0 - len(prev_groups[lab] & cur) / len(cur) if cur else np.nan)
+            turnover = float(np.nansum(fracs)) if not np.isnan(fracs).any() else np.nan
+        rows.append({"date": d, "ls_gross": ls_gross, "turnover_2leg": turnover})
+        prev_groups = groups
+    return pd.DataFrame(rows).set_index("date")
+
+
+def horizon_backtest(
+    factors_df: pd.DataFrame,
+    prices_df: pd.DataFrame,
+    horizon: int,
+    cost_bps: float = config.COST_ROUND_TRIP_BPS,
+    n_groups: int = config.N_GROUPS,
+) -> dict:
+    """非重叠 h 日回测：毛/净年化、毛/净夏普、最大回撤、平均两腿换手。"""
+    panel = horizon_ls_panel(factors_df, prices_df, horizon, n_groups)
+    if panel.empty:
+        return {
+            "n_rebal": 0,
+            "gross_ann": np.nan,
+            "net_ann": np.nan,
+            "sharpe_gross": np.nan,
+            "sharpe_net": np.nan,
+            "max_dd": np.nan,
+            "turnover_2leg": np.nan,
+        }
+    gross = panel["ls_gross"]
+    net = gross - panel["turnover_2leg"] * (cost_bps / 1e4)
+    nav = (1.0 + net.dropna()).cumprod()
+    mdd = float((nav / nav.cummax() - 1.0).min()) if len(nav) else np.nan
+    return {
+        "n_rebal": int(panel["turnover_2leg"].notna().sum()),
+        "gross_ann": _annualize_hday(gross, horizon),
+        "net_ann": _annualize_hday(net, horizon),
+        "sharpe_gross": _sharpe_hday(gross, horizon),
+        "sharpe_net": _sharpe_hday(net, horizon),
+        "max_dd": mdd,
+        "turnover_2leg": float(panel["turnover_2leg"].mean()),
+    }
+
+
+def net_sharpe_by_horizon(
+    factors_df: pd.DataFrame,
+    prices_df: pd.DataFrame,
+    horizons: list[int] = config.HORIZONS,
+    cost_bps: float = config.COST_ROUND_TRIP_BPS,
+    n_groups: int = config.N_GROUPS,
+) -> pd.DataFrame:
+    """持有期网格 × 净成本：每个持有期一行毛/净年化、毛/净夏普、换手。
+
+    用于选持有期：取净夏普最高的那个，而不是拍脑袋。
+    """
+    rows = []
+    for h in horizons:
+        bt = horizon_backtest(factors_df, prices_df, h, cost_bps, n_groups)
+        rows.append({"horizon": h, **bt})
+    return pd.DataFrame(rows)
+
+
+def cost_sensitivity(
+    factors_df: pd.DataFrame,
+    prices_df: pd.DataFrame,
+    cost_grid: list[float] = config.COST_SENSITIVITY_GRID,
+    horizon: int = config.HOLDING_DAYS,
+    n_groups: int = config.N_GROUPS,
+) -> pd.DataFrame:
+    """不同往返成本下的净多空年化/夏普 + 平均换手（非重叠 h 日）。"""
     rows = []
     for bps in cost_grid:
-        p = apply_cost(panel, turnover, bps)
-        sharpe, _ = sharpe_mdd(p["ls_net"])
+        bt = horizon_backtest(factors_df, prices_df, horizon, bps, n_groups)
         rows.append(
             {
                 "cost_bps": bps,
-                "ls_ann_net": _annualize_daily(p["ls_net"]),
-                "sharpe_net": sharpe,
-                "turnover_2leg": float(turnover.mean()),
+                "ls_ann_net": bt["net_ann"],
+                "sharpe_net": bt["sharpe_net"],
+                "turnover_2leg": bt["turnover_2leg"],
             }
         )
     return pd.DataFrame(rows)
@@ -335,28 +453,25 @@ def cost_sensitivity(
 def evaluate_factor(
     name: str,
     factors_df: pd.DataFrame,
-    returns_df: pd.DataFrame,
+    prices_df: pd.DataFrame,
+    horizon: int = config.HOLDING_DAYS,
     n_groups: int = config.N_GROUPS,
     cost_bps: float = config.COST_ROUND_TRIP_BPS,
 ) -> dict:
-    """单因子/合成因子一套指标：IC、分层、gross vs net 多空年化与夏普、换手。"""
-    ic = calc_ic(factors_df, returns_df)
-    bt = layer_backtest(factors_df, returns_df, n_groups)
-    panel = layer_daily(factors_df, returns_df, n_groups)
-    turnover = daily_turnover(factors_df, returns_df, n_groups)
-    gross_sharpe, mdd = sharpe_mdd(panel["ls"]) if len(panel) else (np.nan, np.nan)
-    panel_net = apply_cost(panel, turnover, cost_bps) if len(panel) else panel
-    net_sharpe, _ = sharpe_mdd(panel_net["ls_net"]) if len(panel_net) else (np.nan, np.nan)
+    """单因子/合成因子一套指标（h 日）：IC、gross vs net 多空年化与夏普、换手。"""
+    fac, rets = make_daily_panel(factors_df, prices_df, horizon=horizon)
+    ic = calc_ic(fac, rets)
+    bt = horizon_backtest(factors_df, prices_df, horizon, cost_bps, n_groups)
     return {
         "factor": name,
-        "n_days": bt["n_days"],
+        "n_days": ic["n_days"],
         "rank_ic": ic["ic_mean"],
-        "ls_ann": bt["ls_ann"],
-        "ls_ann_net": _annualize_daily(panel_net["ls_net"]) if len(panel_net) else np.nan,
-        "sharpe": gross_sharpe,
-        "sharpe_net": net_sharpe,
-        "max_dd": mdd,
-        "turnover_2leg": float(turnover.mean()),
+        "ls_ann": bt["gross_ann"],
+        "ls_ann_net": bt["net_ann"],
+        "sharpe": bt["sharpe_gross"],
+        "sharpe_net": bt["sharpe_net"],
+        "max_dd": bt["max_dd"],
+        "turnover_2leg": bt["turnover_2leg"],
     }
 
 
@@ -579,19 +694,20 @@ def industry_sensitivity(
     clean_with: pd.DataFrame,
     clean_without: pd.DataFrame,
     prices_df: pd.DataFrame,
+    horizon: int = config.HOLDING_DAYS,
 ) -> pd.DataFrame:
-    """有/无行业中性化的对照：每个因子两套 ic_mean / ls_ann 及差值。
+    """有/无行业中性化的对照：每个因子两套 ic_mean / ls_ann 及差值（h 日）。
 
     行业是 stock_basic 当前快照（非历史时点），此对照量化「行业快照」对结果的影响。
     """
     rows = []
     for col in FACTOR_COLS:
-        fw, rw = make_daily_panel(clean_with[["date", "ts_code", col]], prices_df)
-        fo, ro = make_daily_panel(clean_without[["date", "ts_code", col]], prices_df)
+        fw, rw = make_daily_panel(clean_with[["date", "ts_code", col]], prices_df, horizon=horizon)
+        fo, ro = make_daily_panel(clean_without[["date", "ts_code", col]], prices_df, horizon=horizon)
         ic_w = calc_ic(fw, rw)["ic_mean"]
         ic_o = calc_ic(fo, ro)["ic_mean"]
-        ls_w = layer_backtest(fw, rw)["ls_ann"]
-        ls_o = layer_backtest(fo, ro)["ls_ann"]
+        ls_w = horizon_backtest(clean_with[["date", "ts_code", col]], prices_df, horizon)["gross_ann"]
+        ls_o = horizon_backtest(clean_without[["date", "ts_code", col]], prices_df, horizon)["gross_ann"]
         rows.append(
             {
                 "factor": col,
@@ -607,42 +723,55 @@ def industry_sensitivity(
 
 
 def main() -> None:
-    #连续很多天的截面，同一截面所有股票，多种因子各自的数值，组成的表格
-    #     一行是一天一只股票。列：date、ts_code（股票代码）、alpha6 / alpha12 / alpha23。
-    # 主键（能唯一标出一行的列）是 date + ts_code。
     factors = pd.read_parquet(DATA_DIR / "factors_clean.parquet")
-    
-    # 列：trade_date、ts_code、开高低收、成交量、复权因子、是否可交易。
     prices = pd.read_parquet(DATA_DIR / "prices.parquet")
-    fac, rets = make_daily_panel(factors, prices)
-    table = summary(fac, rets)
+    H = config.HOLDING_DAYS
 
-    show_cols = [
-        "factor",
-        "n_days",
-        "ic_mean",
-        "icir",
-        "ic_t",
-        "ic_win_rate",
-        "G1_ann",
-        "G2_ann",
-        "G3_ann",
-        "G4_ann",
-        "G5_ann",
-        "ls_ann",
+    # 主口径：持有 H 日、每 H 个交易日调仓（非重叠），IC 为 H 日 RankIC
+    print(f"持有周期 {H} 日（每 {H} 个交易日调仓一次，非重叠）— 单因子:")
+    rows = []
+    for col in FACTOR_COLS:
+        one = factors[["date", "ts_code", col]]
+        fac, rets = make_daily_panel(one, prices, horizon=H)
+        ic = calc_ic(fac, rets)
+        bt = horizon_backtest(one, prices, H, config.COST_ROUND_TRIP_BPS)
+        rows.append(
+            {
+                "factor": col,
+                "n_days": ic["n_days"],
+                "rank_ic": ic["ic_mean"],
+                "icir": ic["icir"],
+                "ic_t": ic["ic_t"],
+                "ls_ann": bt["gross_ann"],
+                "ls_ann_net": bt["net_ann"],
+                "sharpe": bt["sharpe_gross"],
+                "sharpe_net": bt["sharpe_net"],
+                "max_dd": bt["max_dd"],
+                "turnover_2leg": bt["turnover_2leg"],
+            }
+        )
+    table = pd.DataFrame(rows)
+    show = [
+        "factor", "n_days", "rank_ic", "icir", "ic_t",
+        "ls_ann", "ls_ann_net", "sharpe", "sharpe_net", "max_dd", "turnover_2leg",
     ]
-    print(table[show_cols].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+    print(table[show].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
 
-    print(f"\n成本（默认往返 {config.COST_ROUND_TRIP_BPS:.0f} bps）— gross vs net 多空:")
-    net_rows = [evaluate_factor(col, fac[["date", "ts_code", col]], rets) for col in FACTOR_COLS]
-    net_df = pd.DataFrame(net_rows)
-    net_cols = ["factor", "ls_ann", "ls_ann_net", "sharpe", "sharpe_net", "turnover_2leg"]
-    print(net_df[net_cols].to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+    # 持有期选择依据：net_sharpe 随持有期
+    print(f"\n持有期选择（往返 {config.COST_ROUND_TRIP_BPS:.0f} bps）— 净夏普随持有期:")
+    ns_rows = []
+    for col in FACTOR_COLS:
+        ns_rows.append(net_sharpe_by_horizon(factors[["date", "ts_code", col]], prices).assign(factor=col))
+    ns = pd.concat(ns_rows, ignore_index=True)
+    print(
+        ns[["factor", "horizon", "n_rebal", "gross_ann", "net_ann", "sharpe_gross", "sharpe_net", "turnover_2leg"]]
+        .to_string(index=False, float_format=lambda x: f"{x: .4f}")
+    )
 
-    print("\nIC 衰减（持有期 1/5/10/20 日）:")
+    print("\nIC 衰减（毛 IC，1/5/10/20 日）:")
     decay_rows = []
     for col in FACTOR_COLS:
-        d = ic_decay(fac[["date", "ts_code", col]], prices, config.HORIZONS)
+        d = ic_decay(factors[["date", "ts_code", col]], prices, config.HORIZONS)
         decay_rows.append(d.assign(factor=col))
     decay = pd.concat(decay_rows, ignore_index=True)
     print(
@@ -650,10 +779,11 @@ def main() -> None:
         .to_string(index=False, float_format=lambda x: f"{x: .4f}")
     )
 
-    print("\n分年子样本（每年 IC 均值 / t 值）:")
+    print(f"\n分年子样本（{H} 日 IC 均值 / t 值）:")
     sub_rows = []
     for col in FACTOR_COLS:
-        ic = ic_by_date(fac[["date", "ts_code", col]], rets)
+        fac, rets = make_daily_panel(factors[["date", "ts_code", col]], prices, horizon=H)
+        ic = ic_by_date(fac, rets)
         sub_rows.append(ic_by_year(ic).assign(factor=col))
     sub = pd.concat(sub_rows, ignore_index=True)
     print(
@@ -664,21 +794,22 @@ def main() -> None:
     noind_path = DATA_DIR / "factors_clean_noind.parquet"
     if noind_path.exists():
         clean_noind = pd.read_parquet(noind_path)
-        print("\n行业中性化敏感性（有 vs 无行业，同一套市值中性化）:")
-        sens = industry_sensitivity(factors, clean_noind, prices)
+        print(f"\n行业中性化敏感性（{H} 日，有 vs 无行业）:")
+        sens = industry_sensitivity(factors, clean_noind, prices, horizon=H)
         print(sens.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
 
-    print("\n画 IC / 回测曲线 →", PLOTS_DIR)
+    print("\n画图 →", PLOTS_DIR)
     for col in FACTOR_COLS:
-        one = fac[["date", "ts_code", col]]
-        plot_ic(ic_by_date(one, rets), factor_name=col)
-        plot_layer_backtest(one, rets, factor_name=col)
+        one = factors[["date", "ts_code", col]]
+        fac_h, rets_h = make_daily_panel(one, prices, horizon=H)
+        fac_1, rets_1 = make_daily_panel(one, prices, horizon=1)
+        plot_ic(ic_by_date(fac_h, rets_h), factor_name=col)
+        plot_layer_backtest(fac_1, rets_1, factor_name=col)
 
     print("\n核对提示：")
-    print("- IC 均值常见讨论区间大约 0.02~0.05；样本短时可以落在区间外。")
-    print("- IC 图：橙线接近表里的 ic_mean；累计 IC 长期往上通常更好。")
-    print("- 分层：若因子正向，G5 年化应高于 G1；反向则相反。")
-    print("- 净值图为不扣费的毛收益；扣费后看上面的 gross vs net 表。")
+    print(f"- 主口径 = {H} 日持有、每 {H} 日调仓（非重叠）；IC 为 {H} 日 RankIC。")
+    print("- 持有期选择看「净夏普随持有期」表：净夏普最高的一行即推荐持有期。")
+    print("- 净值图为 1 日毛收益（参考）；扣费与持有期见上面的表。")
 
 
 if __name__ == "__main__":
